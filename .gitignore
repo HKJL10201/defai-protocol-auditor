@@ -1,0 +1,6 @@
+# caches
+.vscode
+__pycache__/
+
+bak/
+results/

@@ -1,0 +1,9 @@
+{
+  "name": "good-current-x402-server",
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "express": "latest",
+    "@x402/express-middleware": "latest"
+  }
+}

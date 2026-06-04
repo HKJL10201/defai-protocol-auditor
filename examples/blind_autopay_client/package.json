@@ -1,0 +1,8 @@
+{
+  "name": "blind-autopay-x402-client",
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "@x402/client": "latest"
+  }
+}

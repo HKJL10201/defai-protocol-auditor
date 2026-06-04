@@ -1,0 +1,16 @@
+{
+  "baseline": "demo checklist derived from x402 whitepaper-style flow",
+  "statuses": ["PASS", "POTENTIAL_ISSUE", "UNKNOWN", "VERSION_DRIFT", "NOT_APPLICABLE"],
+  "server_rules": [
+    {"id": "S1_PAYMENT_CHALLENGE", "summary": "Protected resource without valid payment should return HTTP 402 or delegate to x402 middleware."},
+    {"id": "S2_PAYMENT_REQUIREMENTS_PRESENT", "summary": "Payment challenge should include pricing, asset, network, recipient, and resource information, or equivalent current x402 header/middleware behavior."},
+    {"id": "S3_REPLAY_PROTECTION", "summary": "Payment challenge/authorization should include nonce, expiry, paymentId, timestamp, or delegated equivalent."},
+    {"id": "S4_VERIFY_OR_SETTLE_BEFORE_RESOURCE", "summary": "Server should verify/settle/broadcast payment or delegate to a trusted facilitator before executing the protected resource handler."},
+    {"id": "S9_NO_HARDCODED_SECRETS", "summary": "Repo should not hard-code private keys, mnemonics, or production secrets."}
+  ],
+  "client_rules": [
+    {"id": "C1_CLIENT_HANDLES_402", "summary": "Client should detect HTTP 402 / Payment Required."},
+    {"id": "C5_RETRY_WITH_SIGNED_PAYMENT", "summary": "Client should retry with a signed payment authorization or PAYMENT-SIGNATURE equivalent."},
+    {"id": "C3_CLIENT_BUDGET_DOMAIN_RESOURCE_CHECK", "summary": "Client should check budget, domain, amount, and resource before signing/autopaying."}
+  ]
+}
