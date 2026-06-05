@@ -7,7 +7,8 @@ It is intentionally conservative: it emits evidence-backed summaries and
 POTENTIAL_ISSUE/UNKNOWN findings for human review, not final compliance verdicts.
 
 Runs with Python 3.10+ and only the standard library.
-Optional LLM mode uses an OpenAI-compatible /v1/chat/completions endpoint via urllib.
+Optional LLM mode can use an OpenAI-compatible endpoint or Gemini, configured
+with config.json.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import csv
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -24,7 +26,7 @@ import textwrap
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -74,6 +76,10 @@ HEX_KEY_RE = re.compile(r"0x[a-fA-F0-9]{64}")
 ROUTE_RE = re.compile(r"\b(?:app|router|server)\s*\.\s*(get|post|put|patch|delete|all)\s*\(\s*['\"]([^'\"]+)['\"]", re.I)
 STATUS_402_RE = re.compile(r"(?:status\s*\(\s*402\s*\)|HTTP_402|Payment Required|statusCode\s*=\s*402|status\s*:\s*402)", re.I)
 HEADER_ACCESS_RE = re.compile(r"(?:headers?\s*\[\s*['\"]([^'\"]+)['\"]|\.headers?\.get\(\s*['\"]([^'\"]+)['\"]|\.header\(\s*['\"]([^'\"]+)['\"])", re.I)
+DEFAULT_LLM_CONFIG_PATH = Path(__file__).with_name("config.json")
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_LLM_RETRY_HTTP_STATUSES = [429, 500, 503, 504]
 
 
 @dataclass
@@ -100,6 +106,22 @@ class FileSummary:
     budget_terms: list[str]
     hardcoded_secret_evidence: list[dict[str, Any]]
     evidence: list[dict[str, Any]]
+
+
+@dataclass
+class LLMConfig:
+    provider: str
+    api_key: str
+    model: str
+    fallback_models: list[str]
+    base_url: str
+    temperature: float
+    timeout_seconds: int
+    max_retries: int
+    retry_initial_delay_seconds: float
+    retry_max_delay_seconds: float
+    retry_http_statuses: list[int]
+    config_path: str
 
 
 def read_text(path: Path, max_bytes: int = 250_000) -> str | None:
@@ -588,51 +610,292 @@ def selected_snippets(repo: Path, file_summaries: list[FileSummary], max_chars: 
     return "".join(chunks)
 
 
-def call_llm_summary(summary: dict[str, Any], snippets: str) -> dict[str, Any]:
-    api_key = os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        return {"error": "LLM_API_KEY or OPENAI_API_KEY is not set"}
-    base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
-    url = base_url + "/chat/completions"
+def config_string_list(raw: Any, field_name: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"LLM config llm.{field_name} must be a list of strings")
+    out = []
+    for item in raw:
+        value = str(item).strip()
+        if value:
+            out.append(value)
+    return out
+
+
+def config_int_list(raw: Any, field_name: str, default: list[int]) -> list[int]:
+    if raw is None:
+        return default
+    if not isinstance(raw, list):
+        raise ValueError(f"LLM config llm.{field_name} must be a list of integers")
+    out = []
+    for item in raw:
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"LLM config llm.{field_name} must be a list of integers") from e
+    return sorted(set(out))
+
+
+def load_llm_config(config_path: Path) -> LLMConfig:
+    config_path = config_path.expanduser()
+    if not config_path.exists():
+        raise FileNotFoundError(f"LLM config file not found: {config_path}")
+
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON in LLM config: {e}") from e
+
+    if not isinstance(data, dict):
+        raise ValueError("LLM config must be a JSON object")
+    raw = data.get("llm", data)
+    if not isinstance(raw, dict):
+        raise ValueError("LLM config must contain an object at top level or under 'llm'")
+
+    provider = str(raw.get("provider", "openai")).strip().lower()
+    if provider in {"openai", "openai-compatible", "openai_compatible"}:
+        provider = "openai"
+        default_model = "gpt-4o-mini"
+        default_base_url = DEFAULT_OPENAI_BASE_URL
+    elif provider in {"gemini", "google", "google-gemini", "google_gemini"}:
+        provider = "gemini"
+        default_model = "gemini-2.5-flash"
+        default_base_url = DEFAULT_GEMINI_BASE_URL
+    else:
+        raise ValueError(f"Unsupported LLM provider '{provider}'. Use 'openai' or 'gemini'.")
+
+    api_key = str(raw.get("api_key", "")).strip()
+    if not api_key or api_key.lower().startswith(("your_", "replace")):
+        raise ValueError("LLM config is missing llm.api_key")
+
+    model = str(raw.get("model") or default_model).strip()
+    if not model:
+        raise ValueError("LLM config is missing llm.model")
+    fallback_models = config_string_list(raw.get("fallback_models"), "fallback_models")
+    base_url = str(raw.get("base_url") or default_base_url).strip().rstrip("/")
+    if not base_url:
+        raise ValueError("LLM config is missing llm.base_url")
+
+    try:
+        temperature = float(raw.get("temperature", 0))
+    except (TypeError, ValueError) as e:
+        raise ValueError("LLM config llm.temperature must be a number") from e
+
+    timeout_value = raw.get("timeout_seconds", raw.get("timeout", 120))
+    try:
+        timeout_seconds = int(timeout_value)
+    except (TypeError, ValueError) as e:
+        raise ValueError("LLM config llm.timeout_seconds must be an integer") from e
+    if timeout_seconds <= 0:
+        raise ValueError("LLM config llm.timeout_seconds must be greater than zero")
+
+    retry = raw.get("retry", {})
+    if retry is None:
+        retry = {}
+    if not isinstance(retry, dict):
+        raise ValueError("LLM config llm.retry must be an object")
+    try:
+        max_retries = int(retry.get("max_retries", raw.get("max_retries", 2)))
+    except (TypeError, ValueError) as e:
+        raise ValueError("LLM config llm.retry.max_retries must be an integer") from e
+    if max_retries < 0:
+        raise ValueError("LLM config llm.retry.max_retries must be zero or greater")
+    try:
+        retry_initial_delay_seconds = float(retry.get("initial_delay_seconds", raw.get("retry_initial_delay_seconds", 2)))
+        retry_max_delay_seconds = float(retry.get("max_delay_seconds", raw.get("retry_max_delay_seconds", 20)))
+    except (TypeError, ValueError) as e:
+        raise ValueError("LLM config retry delays must be numbers") from e
+    if retry_initial_delay_seconds < 0 or retry_max_delay_seconds < 0:
+        raise ValueError("LLM config retry delays must be zero or greater")
+    retry_http_statuses = config_int_list(
+        retry.get("http_statuses", raw.get("retry_http_statuses")),
+        "retry.http_statuses",
+        DEFAULT_LLM_RETRY_HTTP_STATUSES,
+    )
+
+    return LLMConfig(
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        fallback_models=fallback_models,
+        base_url=base_url,
+        temperature=temperature,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+        retry_initial_delay_seconds=retry_initial_delay_seconds,
+        retry_max_delay_seconds=retry_max_delay_seconds,
+        retry_http_statuses=retry_http_statuses,
+        config_path=str(config_path),
+    )
+
+
+def read_llm_system_prompt() -> str:
     system_prompt = Path(__file__).with_name("prompts").joinpath("file_summary.md")
     if system_prompt.exists():
-        system = system_prompt.read_text(encoding="utf-8")
-    else:
-        system = "You summarize x402 source code behavior. Return JSON only. Do not decide compliance."
+        return system_prompt.read_text(encoding="utf-8")
+    return "You summarize x402 source code behavior. Return JSON only. Do not decide compliance."
 
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps({"static_summary": summary, "selected_code_snippets": snippets})},
-        ],
-    }
+
+def parse_llm_content(content: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        parsed = {"raw_text": content}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def attach_llm_metadata(parsed: dict[str, Any], config: LLMConfig) -> dict[str, Any]:
+    parsed["_llm_provider"] = config.provider
+    parsed["_llm_base_url"] = config.base_url
+    parsed["_llm_model"] = config.model
+    parsed["_llm_fallback_models"] = config.fallback_models
+    parsed["_llm_config_path"] = config.config_path
+    return parsed
+
+
+def post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_seconds: int) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers=headers | {"Content-Type": "application/json"},
         method="POST",
     )
+    with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        raw = resp.read().decode("utf-8")
+    return json.loads(raw)
+
+
+def call_openai_compatible_summary(config: LLMConfig, system: str, user_content: str) -> dict[str, Any]:
+    payload = {
+        "model": config.model,
+        "temperature": config.temperature,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    data = post_json(
+        config.base_url + "/chat/completions",
+        payload,
+        {"Authorization": f"Bearer {config.api_key}"},
+        config.timeout_seconds,
+    )
+    content = data["choices"][0]["message"]["content"]
+    return parse_llm_content(content)
+
+
+def gemini_generate_content_url(config: LLMConfig) -> str:
+    model_name = config.model if config.model.startswith(("models/", "tunedModels/")) else f"models/{config.model}"
+    return f"{config.base_url}/{model_name}:generateContent"
+
+
+def call_gemini_summary(config: LLMConfig, system: str, user_content: str) -> dict[str, Any]:
+    payload = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user_content}]}],
+        "generationConfig": {
+            "temperature": config.temperature,
+            "responseMimeType": "application/json",
+        },
+    }
+    data = post_json(
+        gemini_generate_content_url(config),
+        payload,
+        {"x-goog-api-key": config.api_key},
+        config.timeout_seconds,
+    )
+    candidates = data.get("candidates", [])
+    if not candidates:
+        prompt_feedback = data.get("promptFeedback") or data.get("prompt_feedback") or {}
+        raise ValueError(f"Gemini response contained no candidates: {json.dumps(prompt_feedback)[:500]}")
+    parts = candidates[0].get("content", {}).get("parts", [])
+    content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+    if not content:
+        raise ValueError(f"Gemini response contained no text parts: {json.dumps(candidates[0])[:500]}")
+    return parse_llm_content(content)
+
+
+def llm_model_candidates(config: LLMConfig) -> list[str]:
+    out = []
+    seen = set()
+    for model in [config.model, *config.fallback_models]:
+        if model not in seen:
+            out.append(model)
+            seen.add(model)
+    return out
+
+
+def retry_delay_seconds(config: LLMConfig, failure_index: int) -> float:
+    if config.retry_initial_delay_seconds <= 0:
+        return 0
+    delay = config.retry_initial_delay_seconds * (2 ** failure_index)
+    if config.retry_max_delay_seconds:
+        delay = min(delay, config.retry_max_delay_seconds)
+    jitter = random.uniform(0, min(1.0, delay * 0.1))
+    return delay + jitter
+
+
+def call_provider_summary(config: LLMConfig, system: str, user_content: str) -> dict[str, Any]:
+    if config.provider == "gemini":
+        return call_gemini_summary(config, system, user_content)
+    return call_openai_compatible_summary(config, system, user_content)
+
+
+def call_llm_summary(summary: dict[str, Any], snippets: str, config_path: Path = DEFAULT_LLM_CONFIG_PATH) -> dict[str, Any]:
+    config: LLMConfig | None = None
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode("utf-8")
-        data = json.loads(raw)
-        content = data["choices"][0]["message"]["content"]
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            parsed = {"raw_text": content}
-        parsed["_llm_provider"] = base_url
-        parsed["_llm_model"] = model
-        return parsed
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="ignore")[:2000]
-        return {"error": f"HTTP {e.code}: {body}", "_llm_provider": base_url, "_llm_model": model}
+        config = load_llm_config(config_path)
+        system = read_llm_system_prompt()
+        user_content = json.dumps({"static_summary": summary, "selected_code_snippets": snippets})
+        attempts: list[dict[str, Any]] = []
+        last_error: dict[str, Any] = {"error": "No LLM models were attempted", "_llm_attempts": attempts}
+        for model in llm_model_candidates(config):
+            model_config = replace(config, model=model)
+            for attempt_index in range(config.max_retries + 1):
+                try:
+                    parsed = call_provider_summary(model_config, system, user_content)
+                    attempts.append({"model": model, "attempt": attempt_index + 1, "status": "ok"})
+                    parsed["_llm_attempts"] = attempts
+                    return attach_llm_metadata(parsed, model_config)
+                except urllib.error.HTTPError as e:
+                    body = e.read().decode("utf-8", errors="ignore")[:2000]
+                    retriable = e.code in config.retry_http_statuses
+                    attempt: dict[str, Any] = {
+                        "model": model,
+                        "attempt": attempt_index + 1,
+                        "status": e.code,
+                        "retriable": retriable,
+                        "error": body[:500],
+                    }
+                    attempts.append(attempt)
+                    last_error = {"error": f"HTTP {e.code}: {body}", "_llm_attempts": attempts}
+                    if retriable and attempt_index < config.max_retries:
+                        delay = retry_delay_seconds(config, attempt_index)
+                        attempt["retry_delay_seconds"] = round(delay, 3)
+                        time.sleep(delay)
+                        continue
+                    if retriable:
+                        break
+                    return attach_llm_metadata(last_error, model_config)
+                except Exception as e:
+                    attempts.append({
+                        "model": model,
+                        "attempt": attempt_index + 1,
+                        "status": "error",
+                        "retriable": False,
+                        "error": str(e) or repr(e),
+                    })
+                    last_error = {"error": str(e) or repr(e), "_llm_attempts": attempts}
+                    return attach_llm_metadata(last_error, model_config)
+        return attach_llm_metadata(last_error, config)
     except Exception as e:
-        return {"error": repr(e), "_llm_provider": base_url, "_llm_model": model}
+        error = {"error": str(e) or repr(e)}
+    if config:
+        return attach_llm_metadata(error, config)
+    error["_llm_config_path"] = str(config_path)
+    return error
 
 
 def render_markdown(summary: dict[str, Any], findings: list[dict[str, Any]], llm_summary: dict[str, Any] | None = None) -> str:
@@ -707,7 +970,13 @@ def write_csv_row(csv_path: Path, repo_name: str, findings: list[dict[str, Any]]
             })
 
 
-def analyze_one(src: str, out_root: Path, workdir: Path, use_llm: bool = False) -> dict[str, Any]:
+def analyze_one(
+    src: str,
+    out_root: Path,
+    workdir: Path,
+    use_llm: bool = False,
+    llm_config_path: Path = DEFAULT_LLM_CONFIG_PATH,
+) -> dict[str, Any]:
     repo = clone_or_resolve_repo(src, workdir)
     file_paths = collect_candidate_files(repo)
     file_summaries = [summarize_file(p, repo) for p in file_paths]
@@ -721,7 +990,7 @@ def analyze_one(src: str, out_root: Path, workdir: Path, use_llm: bool = False) 
 
     llm_summary = None
     if use_llm:
-        llm_summary = call_llm_summary(summary, selected_snippets(repo, file_summaries))
+        llm_summary = call_llm_summary(summary, selected_snippets(repo, file_summaries), llm_config_path)
         (repo_out / "llm_summary.json").write_text(json.dumps(llm_summary, indent=2), encoding="utf-8")
 
     (repo_out / "report.md").write_text(render_markdown(summary, findings, llm_summary), encoding="utf-8")
@@ -747,7 +1016,8 @@ def make_argparser() -> argparse.ArgumentParser:
     g.add_argument("--repo-list", help="Text file with one local repo path or GitHub URL per line")
     p.add_argument("--out", default="results", help="Output directory")
     p.add_argument("--workdir", default=".x402-auditor-workdir", help="Directory for cloned repos")
-    p.add_argument("--llm", action="store_true", help="Also run optional OpenAI-compatible LLM summarizer")
+    p.add_argument("--llm", action="store_true", help="Also run optional LLM summarizer")
+    p.add_argument("--config", default=str(DEFAULT_LLM_CONFIG_PATH), help="LLM config JSON path used with --llm")
     p.add_argument("--print-summary", action="store_true", help="Print compact JSON summary to stdout")
     return p
 
@@ -756,13 +1026,14 @@ def main(argv: list[str] | None = None) -> int:
     args = make_argparser().parse_args(argv)
     out_root = Path(args.out).resolve()
     workdir = Path(args.workdir).resolve()
+    llm_config_path = Path(args.config).expanduser()
     out_root.mkdir(parents=True, exist_ok=True)
 
     repos = [args.repo] if args.repo else read_repo_list(Path(args.repo_list))
     results = []
     for src in repos:
         print(f"[analyze] {src}", file=sys.stderr)
-        results.append(analyze_one(src, out_root, workdir, use_llm=args.llm))
+        results.append(analyze_one(src, out_root, workdir, use_llm=args.llm, llm_config_path=llm_config_path))
 
     index = [{"repo": r["repo"], "out": r["out"], "roles": r["summary"].get("roles"), "finding_count": len(r["findings"])} for r in results]
     (out_root / "index.json").write_text(json.dumps(index, indent=2), encoding="utf-8")

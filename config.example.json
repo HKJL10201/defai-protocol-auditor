@@ -1,0 +1,20 @@
+{
+  "llm": {
+    "provider": "gemini",
+    "api_key": "YOUR_GEMINI_API_KEY",
+    "model": "gemini-2.5-flash",
+    "fallback_models": [
+      "gemini-2.5-flash-lite",
+      "gemini-3.5-flash"
+    ],
+    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "temperature": 0,
+    "timeout_seconds": 120,
+    "retry": {
+      "max_retries": 2,
+      "initial_delay_seconds": 2,
+      "max_delay_seconds": 20,
+      "http_statuses": [429, 500, 503, 504]
+    }
+  }
+}

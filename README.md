@@ -66,14 +66,57 @@ python3 x402_auditor.py --repo-list repos.txt --out results
 
 ## Optional LLM mode
 
-The static analyzer is the default. To also ask an OpenAI-compatible model for a behavior summary:
+The static analyzer is the default. To also ask an LLM for a behavior summary, put the provider settings in `config.json` and run with `--llm`. The default config path is `config.json` next to `x402_auditor.py`; use `--config path/to/config.json` to point somewhere else.
+
+Gemini example:
+
+```json
+{
+  "llm": {
+    "provider": "gemini",
+    "api_key": "YOUR_GEMINI_API_KEY",
+    "model": "gemini-2.5-flash",
+    "fallback_models": [
+      "gemini-2.5-flash-lite",
+      "gemini-3.5-flash"
+    ],
+    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "temperature": 0,
+    "timeout_seconds": 120,
+    "retry": {
+      "max_retries": 2,
+      "initial_delay_seconds": 2,
+      "max_delay_seconds": 20,
+      "http_statuses": [429, 500, 503, 504]
+    }
+  }
+}
+```
+
+OpenAI-compatible example:
+
+```json
+{
+  "llm": {
+    "provider": "openai",
+    "api_key": "YOUR_OPENAI_API_KEY",
+    "model": "gpt-4o-mini",
+    "base_url": "https://api.openai.com/v1",
+    "temperature": 0,
+    "timeout_seconds": 120
+  }
+}
+```
+
+Then run:
 
 ```bash
-export LLM_API_KEY='your_api_key'
-export LLM_BASE_URL='https://api.openai.com/v1'   # optional; this is the default
-export LLM_MODEL='gpt-4o-mini'                    # override as needed
 python3 x402_auditor.py --repo examples/bad_custom_server --out results-llm --llm
 ```
+
+`config.json` is ignored by git so local API keys do not get committed. `config.example.json` is a safe template.
+
+For temporary provider issues such as Gemini `503 UNAVAILABLE`, the auditor retries the current model and then tries each configured `fallback_models` entry. The output JSON includes `_llm_attempts` so you can see which model failed or succeeded.
 
 The optional LLM output is written to `llm_summary.json` and copied into `report.md`. Treat it as a reading aid only; the deterministic rule checker still produces the triage findings.
 
@@ -100,6 +143,7 @@ This prototype is not a complete x402 verifier. It is a starter harness for scal
 ```
 x402-auditor/
   README.md
+  config.example.json
   run.sh
   repos.txt
   x402_auditor.py
@@ -140,6 +184,7 @@ x402-auditor/
 | Path | Purpose |
 | --- | --- |
 | x402_auditor.py | Main harness. Handles cloning/resolving repos, file collection, static extraction, aggregation, deterministic rules, optional LLM call, and report generation. |
+| config.example.json | Safe example for local LLM settings. Real secrets belong in ignored `config.json` or another file passed with `--config`. |
 | specs/x402_checklist.json | Human-readable checklist of server/client rules and allowed statuses. In the MVP, the executable rule logic is in run_rules() inside x402_auditor.py. |
 | prompts/file_summary.md | System prompt used only when --llm is enabled. It asks the model to summarize evidence-backed behavior and return JSON. |
 | examples/good_current_server | Toy server using x402 middleware. Shows delegated behavior. |
@@ -184,14 +229,12 @@ The LLM path is optional and is disabled by default. It is designed as a reading
 | Component | Role |
 | --- | --- |
 | selected_snippets() | Builds a bounded prompt context. Small files are included with line numbers. For large files, only evidence-near lines are selected. Default max_chars is 40,000. |
-| call_llm_summary() | Reads LLM_API_KEY or OPENAI_API_KEY, LLM_BASE_URL, and LLM_MODEL. Sends static_summary plus selected_code_snippets to /chat/completions. |
+| load_llm_config() | Reads provider, API key, model, fallback models, base URL, temperature, timeout, and retry settings from JSON config. |
+| call_llm_summary() | Routes OpenAI-compatible providers to `/chat/completions` and Gemini to `models/{model}:generateContent`. Retries transient HTTP failures, tries fallback models, and sends static_summary plus selected_code_snippets. |
 | prompts/file_summary.md | System prompt that forbids compliance decisions and requires evidence-backed JSON. |
 | llm_summary.json | Written only when --llm is enabled. Included in report.md as an optional section. |
 
-```
-export LLM_API_KEY='your_api_key'
-export LLM_BASE_URL='https://api.openai.com/v1'   # optional default
-export LLM_MODEL='gpt-4o-mini'                    # override as needed
+```bash
 python3 x402_auditor.py --repo examples/bad_custom_server --out results-llm --llm
 ```
 
